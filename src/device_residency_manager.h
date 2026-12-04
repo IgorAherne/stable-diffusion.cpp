@@ -49,6 +49,9 @@ struct DeviceResidencyManager {
     // Capacity requests select their backend's weights; protection spans all backends.
     virtual bool fits_compute_backend_capacity(const DeviceMemoryRequest& request,
                                                const std::vector<ggml_tensor*>& required_params) const = 0;
+    // The most of the compute backend's device one graph could hold, were every weight and every runtime buffer the
+    // manager tracks there freed for it (less the capacity checks' safety margin). SIZE_MAX: unknown.
+    virtual size_t compute_backend_device_capacity(ggml_backend_t compute_backend) const { return SIZE_MAX; }
     virtual bool assign_compute_backend(const std::vector<ggml_tensor*>& tensors,
                                         ggml_backend_t compute_backend)                                = 0;
     virtual ggml_tensor* resolve_param_tensor(ggml_tensor* tensor) const { return nullptr; }

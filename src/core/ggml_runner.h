@@ -161,6 +161,10 @@ private:
     bool fits(const std::vector<DeviceMemoryRequest>& requests,
               const std::vector<ggml_tensor*>& params) const;
     bool execute_segment(ggml_cgraph* graph, int n_threads);
+    void collect_graph_params(ggml_cgraph* graph);
+    // foresee's stand-ins for cache entries a graph reads that do not exist yet, and the ones it made
+    std::function<ggml_tensor*(ggml_context*, const std::string&)> foreseen_cache_;
+    std::unordered_set<const ggml_tensor*> foreseen_cache_tensors_;
     void update_retained_cache_reclaimer();
     // Graph kinds (set_graph_kind): the weights the last graph of each kind took, and the weights copied ahead for
     // one kind (prefetch_graph_kind) that the next graph taking any of them activates.
@@ -387,6 +391,28 @@ public:
                                              const std::function<bool()>& read_outputs = {});
 
     ggml_status last_compute_status() const { return last_compute_status_; }
+
+    // What a segment of a graph's cut plan holds on the runtime device while it runs: its compute buffer, its
+    // weights and the next segment's (copied ahead), its outputs for the segments after it, and the cache entries
+    // kept once it has run (those held before the graph and those the graph persists up to and including this one).
+    struct SegmentFootprint {
+        std::string group;
+        size_t compute_bytes = 0;
+        size_t weight_bytes  = 0;
+        size_t cut_bytes     = 0;
+        size_t cache_bytes   = 0;
+        size_t bytes() const;
+    };
+
+    // The footprint of each segment of the graph get_graph builds (one for an uncut graph), planned but not run.
+    // Empty where the graph cannot be built or planned. stand_in: a tensor of the shape and type a cache entry the
+    // graph reads will have (nullptr: none), for the entries not cached yet; they count as cache entries held.
+    std::vector<SegmentFootprint> foresee(get_graph_cb_t get_graph,
+                                          std::function<ggml_tensor*(ggml_context*, const std::string&)> stand_in = {});
+
+    // The most a graph of this runner could hold on its runtime device: its budget (max_graph_vram_bytes), or less
+    // where the device itself has less, everything the residency manager tracks there freed. 0: unknown.
+    size_t graph_capacity_bytes() const;
 
     // The kind of the graphs this runner computes next (e.g. "vision", "text"; "" = none): the weights each kind's
     // last graph took are remembered, so that a later graph of a kind can have its weights copied to the card ahead.

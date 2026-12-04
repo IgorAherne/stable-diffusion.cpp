@@ -330,6 +330,7 @@ public:
     void remove_runtime_owner(uintptr_t owner_id) override;
     bool fits_compute_backend_capacity(const DeviceMemoryRequest& request,
                                        const std::vector<ggml_tensor*>& required_params) const override;
+    size_t compute_backend_device_capacity(ggml_backend_t compute_backend) const override;
     bool segmented_compute_enabled() const override { return !segmented_compute_disabled_; }
     bool prefetch_enabled() const override { return !prefetch_disabled_; }
     bool keeps_staged_params() const override;

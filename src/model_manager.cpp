@@ -13,6 +13,10 @@
 #include "core/util.h"
 #include "model/adapter/lora.hpp"
 
+// Kept free beside every compute allocation: backend scratch buffers and pipelines are not included in graph
+// measurements.
+static constexpr size_t DEVICE_SAFETY_MARGIN = 512ULL * 1024ULL * 1024ULL;
+
 static size_t aligned_offset(const void* buffer, size_t offset, size_t alignment) {
     GGML_ASSERT(alignment != 0 && (alignment & (alignment - 1)) == 0);
     size_t align = (alignment - ((reinterpret_cast<uintptr_t>(buffer) + offset) % alignment)) % alignment;
@@ -1897,9 +1901,7 @@ ModelManager::CapacityCheck ModelManager::check_capacity(
     }
     auto add             = [](size_t a, size_t b) { return b > SIZE_MAX - a ? SIZE_MAX : a + b; };
     const size_t missing = compute_backend_alloc_size(states, true);
-    // Backend scratch buffers and pipelines are not included in graph measurements.
-    constexpr size_t safety_margin = 512ULL * 1024ULL * 1024ULL;
-    result.required_device_bytes   = add(add(request.pending_allocation_bytes, missing), safety_margin);
+    result.required_device_bytes   = add(add(request.pending_allocation_bytes, missing), DEVICE_SAFETY_MARGIN);
     result.required_budget_bytes   = add(request.runtime_peak_bytes(), missing);
     auto available_device_bytes    = [&](ggml_backend_t backend) {
         auto device = ggml_backend_get_device(backend);
@@ -1971,6 +1973,21 @@ bool ModelManager::fits_compute_backend_capacity(
     std::vector<TensorState*> states;
     return resolve_required_tensor_states(required_params, states, request.compute_backend) &&
            check_capacity(request, states).fits();
+}
+
+size_t ModelManager::compute_backend_device_capacity(ggml_backend_t compute_backend) const {
+    ggml_backend_dev_t device = compute_backend != nullptr ? ggml_backend_get_device(compute_backend) : nullptr;
+    if (device == nullptr || sd_backend_is_cpu(compute_backend)) {
+        return SIZE_MAX;
+    }
+    size_t free_bytes = 0, total_bytes = 0;
+    ggml_backend_dev_memory(device, &free_bytes, &total_bytes);
+    if (total_bytes == 0 || free_bytes > total_bytes) {
+        return SIZE_MAX;
+    }
+    const size_t tracked  = compute_backend_resident_bytes(compute_backend) + other_runtime_resident_bytes(0, compute_backend);
+    const size_t freeable = std::min(free_bytes + tracked, total_bytes);
+    return freeable > DEVICE_SAFETY_MARGIN ? freeable - DEVICE_SAFETY_MARGIN : 0;
 }
 
 bool ModelManager::is_evictable_state(const TensorState* state,

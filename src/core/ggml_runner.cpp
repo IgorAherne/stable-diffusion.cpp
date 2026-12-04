@@ -609,7 +609,14 @@ GGMLRunnerContext GGMLRunner::get_context(ggml_cgraph* graph) {
     runner_ctx.weight_adapter        = weight_adapter;
     runner_ctx.debug_tensors         = &debug_tensors;
     runner_ctx.get_cache_tensor      = [this](const std::string& name) {
-        return this->get_cache_tensor_by_name(name);
+        ggml_tensor* tensor = this->get_cache_tensor_by_name(name);
+        if (tensor == nullptr && foreseen_cache_) {
+            tensor = foreseen_cache_(compute_ctx, name);
+            if (tensor != nullptr) {
+                foreseen_cache_tensors_.insert(tensor);
+            }
+        }
+        return tensor;
     };
     runner_ctx.cache_tensor = [this, graph](const std::string& name, ggml_tensor* tensor) {
         this->cache(name, tensor, graph);
@@ -715,15 +722,7 @@ std::optional<sd::Tensor<float>> GGMLRunner::compute(get_graph_cb_t get_graph,
     if (!prepare_compute_graph(get_graph, &graph)) {
         return std::nullopt;
     }
-    params_tensor_set_dirty_ = true;
-    rebuild_params_tensor_set();
-    if (auto manager = residency_manager.lock()) {
-        for (int i = 0; i < sd::ggml_graph_cut::leaf_count(graph); ++i) {
-            auto* parameter = manager->resolve_param_tensor(sd::ggml_graph_cut::leaf_tensor(graph, i));
-            if (parameter != nullptr)
-                params_tensor_set_.insert(parameter);
-        }
-    }
+    collect_graph_params(graph);
     std::optional<sd::Tensor<float>> output;
     try {
         output = execute_graph(graph, n_threads, no_return, read_outputs);
@@ -834,6 +833,102 @@ bool GGMLRunner::fits(const std::vector<DeviceMemoryRequest>& requests,
         }
     }
     return true;
+}
+
+void GGMLRunner::collect_graph_params(ggml_cgraph* graph) {
+    params_tensor_set_dirty_ = true;
+    rebuild_params_tensor_set();
+    if (auto manager = residency_manager.lock()) {
+        for (int i = 0; i < sd::ggml_graph_cut::leaf_count(graph); ++i) {
+            auto* parameter = manager->resolve_param_tensor(sd::ggml_graph_cut::leaf_tensor(graph, i));
+            if (parameter != nullptr)
+                params_tensor_set_.insert(parameter);
+        }
+    }
+}
+
+size_t GGMLRunner::SegmentFootprint::bytes() const {
+    return add_bytes(add_bytes(compute_bytes, weight_bytes), add_bytes(cut_bytes, cache_bytes));
+}
+
+std::vector<GGMLRunner::SegmentFootprint> GGMLRunner::foresee(get_graph_cb_t get_graph,
+                                                              std::function<ggml_tensor*(ggml_context*, const std::string&)> stand_in) {
+    std::vector<SegmentFootprint> footprint;
+    if (graph_active_ || !runner_start()) {
+        return footprint;
+    }
+    graph_active_   = true;
+    foreseen_cache_ = std::move(stand_in);
+    foreseen_cache_tensors_.clear();
+    ggml_cgraph* graph = nullptr;
+    if (prepare_compute_graph(get_graph, &graph)) {
+        collect_graph_params(graph);
+        // A graph with stand-ins is planned apart: its plan's compute buffers hold them, the real graph's do not.
+        ggml_graph_cut::PlanCache own_plans;
+        const auto& plan   = foreseen_cache_tensors_.empty()
+                                 ? resolve_graph_cut_plan(graph)
+                                 : ggml_graph_cut::resolve_plan(runtime_backend, graph, &own_plans, params_tensor_set_, get_desc().c_str());
+        size_t stand_ins = 0;
+        for (const ggml_tensor* tensor : foreseen_cache_tensors_) {
+            stand_ins = add_bytes(stand_ins, ggml_nbytes(tensor));
+        }
+        size_t cache_bytes = add_bytes(cache_.resident_bytes(ggml_backend_get_device(runtime_backend)), stand_ins);
+        auto weight_bytes = [](const std::vector<ggml_tensor*>& params) {
+            size_t bytes = 0;
+            for (ggml_tensor* param : params) {
+                bytes = add_bytes(bytes, ggml_nbytes(param));
+            }
+            return bytes;
+        };
+        if (plan.valid && plan.has_cuts && plan.segments.size() > 1) {
+            for (size_t index = 0; index < plan.segments.size(); ++index) {
+                const auto& segment           = plan.segments[index];
+                ggml_context* segment_context = nullptr;
+                auto segment_graph            = ggml_graph_cut::build_segment_graph(graph, segment, &segment_context);
+                cache_bytes                   = add_bytes(cache_bytes, cache_.pending_bytes(segment_graph));
+                ggml_free(segment_context);
+                size_t stand_in_bytes = 0;
+                for (const auto& input : segment.input_refs) {
+                    const ggml_tensor* tensor = ggml_graph_cut::input_tensor(graph, input);
+                    if (foreseen_cache_tensors_.count(tensor) != 0) {
+                        stand_in_bytes = add_bytes(stand_in_bytes, ggml_nbytes(tensor));
+                    }
+                }
+                SegmentFootprint entry;
+                entry.group         = segment.group_name;
+                entry.compute_bytes = segment.compute_buffer_size > stand_in_bytes ? segment.compute_buffer_size - stand_in_bytes : 0;
+                entry.weight_bytes  = weight_bytes(ggml_graph_cut::param_tensors(graph, segment));
+                if (index + 1 < plan.segments.size()) {
+                    entry.weight_bytes = add_bytes(entry.weight_bytes, weight_bytes(ggml_graph_cut::param_tensors(graph, plan.segments[index + 1])));
+                }
+                entry.cut_bytes   = index + 1 == plan.segments.size() ? 0 : cut_cache_.estimate_output_bytes(graph, segment);
+                entry.cache_bytes = cache_bytes;
+                footprint.push_back(entry);
+            }
+        } else if (plan.valid) {
+            SegmentFootprint entry;
+            entry.group         = "graph";
+            entry.compute_bytes = plan.compute_buffer_size > stand_ins ? plan.compute_buffer_size - stand_ins : 0;
+            entry.weight_bytes  = weight_bytes(collect_used_param_tensors(graph));
+            entry.cache_bytes   = add_bytes(cache_bytes, cache_.pending_bytes(graph));
+            footprint.push_back(entry);
+        }
+    }
+    cache_.graph_end(false);
+    backend_tensor_data_map.clear();
+    free_compute_ctx();
+    foreseen_cache_ = nullptr;
+    foreseen_cache_tensors_.clear();
+    graph_active_ = false;
+    return footprint;
+}
+
+size_t GGMLRunner::graph_capacity_bytes() const {
+    size_t capacity = max_graph_vram_bytes > 0 ? max_graph_vram_bytes : SIZE_MAX;
+    if (auto manager = residency_manager.lock()) {
+        capacity = std::min(capacity, manager->compute_backend_device_capacity(runtime_backend));
+    }
+    return capacity == SIZE_MAX ? 0 : capacity;
 }
 
 bool GGMLRunner::execute_segment(ggml_cgraph* graph, int n_threads) {
