@@ -725,7 +725,11 @@ std::optional<sd::Tensor<float>> GGMLRunner::compute(get_graph_cb_t get_graph,
     collect_graph_params(graph);
     std::optional<sd::Tensor<float>> output;
     try {
-        output = execute_graph(graph, n_threads, no_return, read_outputs);
+        output = execute_graph(graph, n_threads, no_return, read_outputs, false);
+        if (!output.has_value() && cut_retry_ && last_compute_status_ == GGML_STATUS_ALLOC_FAILED) {
+            LOG_WARN("%s does not fit in one piece after all; running it in segments", get_desc().c_str());
+            output = execute_graph(graph, n_threads, no_return, read_outputs, true);
+        }
     } catch (const std::bad_alloc&) {
         last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
         LOG_ERROR("%s graph allocation failed", get_desc().c_str());
@@ -1075,7 +1079,8 @@ bool GGMLRunner::prefetch_graph_kind(const char* kind, size_t headroom_bytes) {
     return true;
 }
 
-std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n_threads, bool no_return, const std::function<bool()>& read_outputs) {
+std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n_threads, bool no_return, const std::function<bool()>& read_outputs, bool cut) {
+    cut_retry_ = false;
     if (!assign_graph_cut_layer_split_backends(graph)) {
         return std::nullopt;
     }
@@ -1109,10 +1114,11 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
     // A copy ahead for a later graph (prefetch_graph_kind) gives way to the graph that runs now.
     auto fits_monolithic = [&]() { return check_monolithic() || (drop_pending_prefetch() && check_monolithic()); };
     auto manager         = residency_manager.lock();
-    const bool segmented = !is_multi_device() && !sd_backend_is_cpu(runtime_backend) &&
+    const bool cuttable  = !is_multi_device() && !sd_backend_is_cpu(runtime_backend) &&
                            manager != nullptr && manager->segmented_compute_enabled() &&
-                           cached_plan.valid && cached_plan.has_cuts && cached_plan.segments.size() > 1 &&
-                           !fits_monolithic();
+                           cached_plan.valid && cached_plan.has_cuts && cached_plan.segments.size() > 1;
+    const bool segmented = cuttable && (cut || !fits_monolithic());
+    cut_retry_           = cuttable && !segmented;
     ggml_graph_cut::Plan monolithic_plan;
     if (!segmented) {
         monolithic_plan.segments.emplace_back();
@@ -1262,6 +1268,7 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
         t_copy1 = ggml_time_us();
         LOG_DEBUG("%s executing segment %zu/%zu: %s", get_desc().c_str(),
                   index + 1, plan.segments.size(), segment.group_name.c_str());
+        cut_retry_ = false;
         if (!execute_segment(segment_graph, n_threads)) {
             return fail_segment("execution");
         }

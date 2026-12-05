@@ -175,7 +175,10 @@ private:
     // A copy ahead still waiting for its graph freed (a graph of this runner short of memory, or the run's end).
     // -> whether there was one.
     bool drop_pending_prefetch();
-    std::optional<sd::Tensor<float>> execute_graph(ggml_cgraph* graph, int n_threads, bool no_return, const std::function<bool()>& read_outputs);
+    // execute_graph(..., cut = false) ran a graph in one piece that its cut plan could have run in segments, and it
+    // failed before executing: the one-piece choice (fits_monolithic) is a forecast, so compute() runs it again cut.
+    bool cut_retry_ = false;
+    std::optional<sd::Tensor<float>> execute_graph(ggml_cgraph* graph, int n_threads, bool no_return, const std::function<bool()>& read_outputs, bool cut);
 
 protected:
     typedef std::function<ggml_cgraph*()> get_graph_cb_t;
