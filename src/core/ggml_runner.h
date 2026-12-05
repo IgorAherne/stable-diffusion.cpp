@@ -393,8 +393,9 @@ public:
     ggml_status last_compute_status() const { return last_compute_status_; }
 
     // What a segment of a graph's cut plan holds on the runtime device while it runs: its compute buffer, its
-    // weights and the next segment's (copied ahead), its outputs for the segments after it, and the cache entries
-    // kept once it has run (those held before the graph and those the graph persists up to and including this one).
+    // weights and the next segment's (copied ahead), the graph-cut tensors held then (GraphCutTensorCache::
+    // foresee_resident_bytes), and the cache entries kept once it has run (those held before the graph and those the
+    // graph persists up to and including this one).
     struct SegmentFootprint {
         std::string group;
         size_t compute_bytes = 0;
@@ -411,7 +412,8 @@ public:
                                           std::function<ggml_tensor*(ggml_context*, const std::string&)> stand_in = {});
 
     // The most a graph of this runner could hold on its runtime device: its budget (max_graph_vram_bytes), or less
-    // where the device itself has less, everything the residency manager tracks there freed. 0: unknown.
+    // where the device itself has less, everything the residency manager tracks there freed; less the planning
+    // headroom. 0: unknown.
     size_t graph_capacity_bytes() const;
 
     // The kind of the graphs this runner computes next (e.g. "vision", "text"; "" = none): the weights each kind's

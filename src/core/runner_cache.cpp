@@ -232,6 +232,24 @@ namespace sd {
         return bytes;
     }
 
+    // The device bytes capture() gives each of a segment's outputs that later segments read, by name.
+    static std::vector<std::pair<std::string, size_t>> cut_output_sizes(ggml_cgraph* graph,
+                                                                        const ggml_graph_cut::Segment& segment,
+                                                                        ggml_backend_buffer_type_t buffer_type) {
+        std::vector<std::pair<std::string, size_t>> sizes;
+        const size_t alignment = ggml_backend_buft_get_alignment(buffer_type);
+        for (size_t output_idx = 0; output_idx < segment.output_node_indices.size(); ++output_idx) {
+            ggml_tensor* output = ggml_graph_cut::output_tensor(graph, segment, output_idx);
+            if (output == nullptr || !ggml_graph_cut::is_graph_cut_tensor(output) ||
+                !segment.future_cut_names.count(output->name)) {
+                continue;
+            }
+            const size_t need = ggml_backend_buft_get_alloc_size(buffer_type, ggml_graph_cut::cache_source_tensor(output));
+            sizes.emplace_back(output->name, need == 0 ? 0 : GGML_PAD(need, alignment));
+        }
+        return sizes;
+    }
+
     size_t GraphCutTensorCache::estimate_output_bytes(
         ggml_cgraph* graph,
         const ggml_graph_cut::Segment& segment) const {
@@ -240,7 +258,6 @@ namespace sd {
         if (buffer_type == nullptr) {
             return SIZE_MAX;
         }
-        const size_t alignment = ggml_backend_buft_get_alignment(buffer_type);
         // An output that capture() will place in a spare buffer allocates nothing: the spare is already counted in
         // resident_bytes. The same greedy matching as capture's.
         std::vector<ggml_backend_buffer_t> spares;
@@ -248,20 +265,13 @@ namespace sd {
             spares.push_back(spare->buffer);
         }
         size_t total_size = 0;
-        for (size_t output_idx = 0; output_idx < segment.output_node_indices.size(); ++output_idx) {
-            ggml_tensor* output = ggml_graph_cut::output_tensor(graph, segment, output_idx);
-            if (output == nullptr || !ggml_graph_cut::is_graph_cut_tensor(output) ||
-                !segment.future_cut_names.count(output->name)) {
-                continue;
-            }
-            ggml_tensor* source      = ggml_graph_cut::cache_source_tensor(output);
-            const size_t need        = ggml_backend_buft_get_alloc_size(buffer_type, source);
-            const size_t tensor_size = GGML_PAD(need, alignment);
-            auto spare               = need == 0 ? spares.end()
-                                                 : std::find_if(spares.begin(), spares.end(), [&](ggml_backend_buffer_t buffer) {
-                                                       return ggml_backend_buffer_get_type(buffer) == buffer_type &&
-                                                              ggml_backend_buffer_get_size(buffer) == tensor_size;
-                                                   });
+        for (const auto& output : cut_output_sizes(graph, segment, buffer_type)) {
+            const size_t tensor_size = output.second;
+            auto spare               = tensor_size == 0 ? spares.end()
+                                                        : std::find_if(spares.begin(), spares.end(), [&](ggml_backend_buffer_t buffer) {
+                                                              return ggml_backend_buffer_get_type(buffer) == buffer_type &&
+                                                                     ggml_backend_buffer_get_size(buffer) == tensor_size;
+                                                          });
             if (spare != spares.end()) {
                 spares.erase(spare);
                 continue;
@@ -271,13 +281,60 @@ namespace sd {
         return total_size;
     }
 
+    std::vector<size_t> GraphCutTensorCache::foresee_resident_bytes(ggml_cgraph* graph, const ggml_graph_cut::Plan& plan) const {
+        std::vector<size_t> held(plan.segments.size(), 0);
+        ggml_backend_buffer_type_t buffer_type = ggml_backend_get_default_buffer_type(backend_);
+        if (buffer_type == nullptr) {
+            return held;
+        }
+        std::map<std::string, size_t> cuts;
+        std::vector<size_t> spares;
+        auto prune_to = [&](const std::unordered_set<std::string>& keep_names) {
+            for (auto it = cuts.begin(); it != cuts.end();) {
+                if (keep_names.count(it->first)) {
+                    ++it;
+                    continue;
+                }
+                if (spares.size() < MAX_SPARES) {
+                    spares.push_back(it->second);
+                }
+                it = cuts.erase(it);
+            }
+        };
+        auto total = [&]() {
+            size_t bytes = 0;
+            for (const auto& cut : cuts) {
+                bytes += cut.second;
+            }
+            for (size_t spare : spares) {
+                bytes += spare;
+            }
+            return bytes;
+        };
+        for (size_t index = 0; index < plan.segments.size(); ++index) {
+            const auto& segment = plan.segments[index];
+            prune_to(segment.live_cut_names);
+            const size_t before = total();
+            for (const auto& output : cut_output_sizes(graph, segment, buffer_type)) {
+                auto spare = std::find(spares.begin(), spares.end(), output.second);
+                if (output.second > 0 && spare != spares.end()) {
+                    spares.erase(spare);
+                }
+                cuts[output.first] = output.second;
+            }
+            held[index] = std::max(before, total());
+            prune_to(segment.future_cut_names);
+        }
+        return held;
+    }
+
     void GraphCutTensorCache::prune(const std::unordered_set<std::string>& keep_names) {
         for (auto it = tensors_.begin(); it != tensors_.end();) {
             if (keep_names.count(it->first)) {
                 ++it;
                 continue;
             }
-            if (spare_.size() < 2 && it->second != nullptr && it->second->buffer != nullptr &&
+            if (spare_.size() < MAX_SPARES && it->second != nullptr && it->second->buffer != nullptr &&
                 !ggml_backend_buffer_is_host(it->second->buffer)) {
                 spare_.push_back(std::move(it->second));
             }

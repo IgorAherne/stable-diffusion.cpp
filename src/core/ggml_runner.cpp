@@ -781,6 +781,10 @@ static size_t add_bytes(size_t a, size_t b) {
     return b > SIZE_MAX - a ? SIZE_MAX : a + b;
 }
 
+// Kept free by plans made before a graph runs, for the drift between their estimates and its allocations; execution
+// keeps the normal limits.
+static constexpr size_t PLANNING_HEADROOM = 128ULL * 1024ULL * 1024ULL;
+
 ComputeWorkspace::Measurement GGMLRunner::measure(ggml_cgraph* graph, size_t direct_bytes) {
     auto external_backend = [&](const ggml_tensor* tensor) -> ggml_backend_t {
         if (!params_tensor_set_.count(tensor)) {
@@ -860,6 +864,17 @@ std::vector<GGMLRunner::SegmentFootprint> GGMLRunner::foresee(get_graph_cb_t get
     graph_active_   = true;
     foreseen_cache_ = std::move(stand_in);
     foreseen_cache_tensors_.clear();
+    struct ForeseeEndGuard {
+        GGMLRunner& runner;
+        ~ForeseeEndGuard() {
+            runner.cache_.graph_end(false);
+            runner.backend_tensor_data_map.clear();
+            runner.free_compute_ctx();
+            runner.foreseen_cache_ = nullptr;
+            runner.foreseen_cache_tensors_.clear();
+            runner.graph_active_ = false;
+        }
+    } end_guard{*this};
     ggml_cgraph* graph = nullptr;
     if (prepare_compute_graph(get_graph, &graph)) {
         collect_graph_params(graph);
@@ -881,6 +896,7 @@ std::vector<GGMLRunner::SegmentFootprint> GGMLRunner::foresee(get_graph_cb_t get
             return bytes;
         };
         if (plan.valid && plan.has_cuts && plan.segments.size() > 1) {
+            const auto cut_bytes = cut_cache_.foresee_resident_bytes(graph, plan);
             for (size_t index = 0; index < plan.segments.size(); ++index) {
                 const auto& segment           = plan.segments[index];
                 ggml_context* segment_context = nullptr;
@@ -901,7 +917,7 @@ std::vector<GGMLRunner::SegmentFootprint> GGMLRunner::foresee(get_graph_cb_t get
                 if (index + 1 < plan.segments.size()) {
                     entry.weight_bytes = add_bytes(entry.weight_bytes, weight_bytes(ggml_graph_cut::param_tensors(graph, plan.segments[index + 1])));
                 }
-                entry.cut_bytes   = index + 1 == plan.segments.size() ? 0 : cut_cache_.estimate_output_bytes(graph, segment);
+                entry.cut_bytes   = cut_bytes[index];
                 entry.cache_bytes = cache_bytes;
                 footprint.push_back(entry);
             }
@@ -914,12 +930,6 @@ std::vector<GGMLRunner::SegmentFootprint> GGMLRunner::foresee(get_graph_cb_t get
             footprint.push_back(entry);
         }
     }
-    cache_.graph_end(false);
-    backend_tensor_data_map.clear();
-    free_compute_ctx();
-    foreseen_cache_ = nullptr;
-    foreseen_cache_tensors_.clear();
-    graph_active_ = false;
     return footprint;
 }
 
@@ -928,7 +938,7 @@ size_t GGMLRunner::graph_capacity_bytes() const {
     if (auto manager = residency_manager.lock()) {
         capacity = std::min(capacity, manager->compute_backend_device_capacity(runtime_backend));
     }
-    return capacity == SIZE_MAX ? 0 : capacity;
+    return capacity == SIZE_MAX || capacity <= PLANNING_HEADROOM ? 0 : capacity - PLANNING_HEADROOM;
 }
 
 bool GGMLRunner::execute_segment(ggml_cgraph* graph, int n_threads) {
@@ -1081,11 +1091,9 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
         return std::nullopt;
     }
     auto check_monolithic = [&]() {
-        // Planning headroom absorbs allocation estimate drift; execution keeps the normal limits.
-        constexpr size_t planning_headroom = 128ULL * 1024ULL * 1024ULL;
-        auto requests                      = memory_requests(full_measurement.buffers, cache_.pending_bytes(graph));
+        auto requests = memory_requests(full_measurement.buffers, cache_.pending_bytes(graph));
         for (auto& request : requests) {
-            request.pending_allocation_bytes = add_bytes(request.pending_allocation_bytes, planning_headroom);
+            request.pending_allocation_bytes = add_bytes(request.pending_allocation_bytes, PLANNING_HEADROOM);
         }
         if (auto keeper = residency_manager.lock(); keeper != nullptr && keeper->keeps_staged_params()) {
             // other runners' weights kept idle on the card are evicted before this graph is cut into segments

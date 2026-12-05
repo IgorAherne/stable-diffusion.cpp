@@ -1803,20 +1803,19 @@ namespace Qwen {
             }
             // A STORE step the card cannot hold (foreseen from the cut plans) fills the cache by the pass instead, or,
             // where the REUSE steps would not fit either, the steps run uncached at once. The same values up to the
-            // rounding of sums the kernels split by row count (bit for bit on sm_75; ~44 dB on sm_61, as uncached).
-            // A wrong forecast ends in the fallbacks below.
-            const size_t capacity = graph_capacity_bytes();
-            auto over_capacity    = [&](const std::vector<GGMLRunner::SegmentFootprint>& segments) {
-                return std::any_of(segments.begin(), segments.end(), [&](const auto& segment) { return segment.bytes() > capacity; });
-            };
-            auto peak = [](const std::vector<GGMLRunner::SegmentFootprint>& segments) {
-                size_t bytes = 0;
-                for (const auto& segment : segments) {
-                    bytes = std::max(bytes, segment.bytes());
-                }
-                return bytes / (1024.0 * 1024.0);
-            };
-            if (pass_attends() && !pass_tried && capacity > 0) {
+            // rounding of sums the kernels may split by row count. A wrong forecast ends in the fallbacks below.
+            const size_t capacity = pass_attends() && !pass_tried ? graph_capacity_bytes() : 0;
+            if (capacity > 0) {
+                auto over_capacity = [&](const std::vector<GGMLRunner::SegmentFootprint>& segments) {
+                    return std::any_of(segments.begin(), segments.end(), [&](const auto& segment) { return segment.bytes() > capacity; });
+                };
+                auto peak = [](const std::vector<GGMLRunner::SegmentFootprint>& segments) {
+                    size_t bytes = 0;
+                    for (const auto& segment : segments) {
+                        bytes = std::max(bytes, segment.bytes());
+                    }
+                    return bytes / (1024.0 * 1024.0);
+                };
                 run(cache, BlockCacheGraph::NONE, true);
                 const auto store = footprint;
                 LOG_VERBOSE("Qwen Image 2.1: the first step over the prefix and the picture foreseen at %.0f MB of %.0f MB",

@@ -12,6 +12,7 @@
 
 namespace sd::ggml_graph_cut {
     struct Segment;
+    struct Plan;
 }
 
 namespace sd {
@@ -68,6 +69,7 @@ namespace sd {
         // tensors, and a new device buffer is filled with zeros by the driver at its first use (Windows: ~24 ms a
         // GB). Freed with the graph's end (clear).
         std::vector<std::unique_ptr<CachedTensor>> spare_;
+        static constexpr size_t MAX_SPARES = 2;
 
     public:
         explicit GraphCutTensorCache(ggml_backend_t backend)
@@ -76,6 +78,10 @@ namespace sd {
         size_t resident_bytes(ggml_backend_dev_t device) const;
         size_t estimate_output_bytes(ggml_cgraph* graph,
                                      const ggml_graph_cut::Segment& segment) const;
+        // The bytes this cache would hold on the device while each segment of the plan runs, from an empty cache:
+        // the cuts kept for later segments, the spares and the segment's own new outputs, by the rules of prune and
+        // capture.
+        std::vector<size_t> foresee_resident_bytes(ggml_cgraph* graph, const ggml_graph_cut::Plan& plan) const;
         ggml_status capture(ggml_cgraph* graph, const ggml_graph_cut::Segment& segment, const char* log_desc);
         void prune(const std::unordered_set<std::string>& keep_names);
         void clear() {
