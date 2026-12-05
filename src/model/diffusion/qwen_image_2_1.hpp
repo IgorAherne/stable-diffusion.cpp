@@ -860,21 +860,38 @@ namespace Qwen {
         // picture). So only where the products are alike at the three counts (block_products_rows_alike) and the
         // prefix is at least as long, the case measured, and with a cache the pass's stand-in attention takes
         // (qwen_image_2_1_prefix_pass_attends).
-        // SD_QWEN_PREFIX_PASS (read per sampling run) is the pass's one switch: "0" never (the one-graph first step
-        // and its fallbacks, as builds before the pass); "fit" (also when unset or unknown: it never changes a picture
-        // whose first step fits) only where that step is foreseen not to fit or fails; "1" that, and also where the
-        // gate above gives the same picture bit for bit (Spellcast3D's launcher on sm_80+); "always" wherever the
-        // pass can fill the cache, the picture alike or not (comparisons). On a 12 GB RTX 3060 the gate's pass saves
-        // ~0.5 s of a SuperTexture view's first step. The VAE graphs after it once ran ~2x slower: the process at ~10.9 GB of the card, the driver had put a 64 MB allocation in shared system memory
-        // (WDDM's sysmem fallback: the process's "Shared Usage" counter +64 MB while they were slow); with the run's
-        // prefix freed at its end (SD_QWEN_PREFIX_DROP) the decode and the albedo pass stay ~3 GB further from it.
+        // On a 12 GB RTX 3060 the gate's pass saves ~0.5 s of a SuperTexture view's first step. The VAE graphs after it
+        // once ran ~2x slower: the process at ~10.9 GB of the card, the driver had put a 64 MB allocation in shared
+        // system memory (WDDM's sysmem fallback: the process's "Shared Usage" counter +64 MB while they were slow);
+        // with the run's prefix freed at its end (SD_QWEN_PREFIX_DROP) the decode and the albedo pass stay ~3 GB
+        // further from it.
+        // SD_QWEN_PREFIX_PASS (read per sampling run) is the pass's one switch:
         enum class PrefixPass {
-            OFF,
-            FIT,
-            EXACT,
-            ALWAYS
+            OFF,    // "0": never; the one-graph first step and its fallbacks
+            FIT,    // "fit", unset or unknown: only where the one-graph step is foreseen not to fit, or fails for memory
+                    // (a picture whose first step fits never changes)
+            EXACT,  // "1": that, and wherever the gate above gives the same picture bit for bit (Spellcast3D's launcher
+                    // on sm_80+)
+            ALWAYS  // "always": wherever the pass can fill the cache, the picture alike or not (comparisons)
         };
         PrefixPass prefix_pass = PrefixPass::FIT;
+
+        static PrefixPass parse_prefix_pass(const char* value) {
+            const std::string text = value != nullptr ? value : "fit";
+            if (text == "0") {
+                return PrefixPass::OFF;
+            }
+            if (text == "1") {
+                return PrefixPass::EXACT;
+            }
+            if (text == "always") {
+                return PrefixPass::ALWAYS;
+            }
+            if (text != "fit") {
+                LOG_WARN("ignoring invalid SD_QWEN_PREFIX_PASS '%s' (0, fit, 1 or always): fit", value);
+            }
+            return PrefixPass::FIT;
+        }
 
         // SD_QWEN_PREFIX_DROP=1 (read per sampling run): the run's prefixes are freed at its end even where they are
         // kept (keep_prefixes still decides how a step computes, so the pictures stay the same) - for a caller whose
@@ -1425,15 +1442,7 @@ namespace Qwen {
                 // as its keys, the prefix ids, start again). This run's setting: the product form's (the environment
                 // variable, read now, else the model arg) with its schedule for this run's step count, else the research
                 // setting.
-                const char* prefix_pass_env = std::getenv("SD_QWEN_PREFIX_PASS");
-                const std::string prefix_pass_value = prefix_pass_env != nullptr ? prefix_pass_env : "fit";
-                prefix_pass = prefix_pass_value == "0"        ? PrefixPass::OFF
-                              : prefix_pass_value == "1"      ? PrefixPass::EXACT
-                              : prefix_pass_value == "always" ? PrefixPass::ALWAYS
-                                                              : PrefixPass::FIT;
-                if (prefix_pass == PrefixPass::FIT && prefix_pass_value != "fit") {
-                    LOG_WARN("ignoring invalid SD_QWEN_PREFIX_PASS '%s' (0, fit, 1 or always): fit", prefix_pass_env);
-                }
+                prefix_pass                 = parse_prefix_pass(std::getenv("SD_QWEN_PREFIX_PASS"));
                 const char* prefix_drop_env = std::getenv("SD_QWEN_PREFIX_DROP");
                 drop_prefixes_after_run     = prefix_drop_env != nullptr && std::strcmp(prefix_drop_env, "1") == 0;
                 block_cache_states.clear();
@@ -1779,18 +1788,29 @@ namespace Qwen {
             auto run_step = [&](const QwenImage21PrefixCache& active_cache) {
                 return block_id != 0 ? run_block_cached(active_cache) : run(active_cache, BlockCacheGraph::NONE);
             };
-            auto prefix_only = [&]() {
-                auto prefix_cache = cache;
-                prefix_cache.mode = QwenImage21PrefixCache::Mode::PREFIX;
-                return prefix_cache;
+            auto with_mode = [&](QwenImage21PrefixCache::Mode mode) {
+                auto other = cache;
+                other.mode = mode;
+                return other;
             };
+
+            // Where memory is short the step is drawn in one of three ways, the next where one does not fit: as the cache
+            // stands (a STORE step is one graph over the prefix and the picture); with the prefix cache filled by the
+            // prefix-only pass, as a REUSE step (pass_open); without the caches (draw_uncached). A graph the runner
+            // reports short of memory it has already run in one piece and in segments (GGMLRunner::execute_graph):
+            // none is run again here as it was.
             bool pass_tried = false;
-            // The prefix-only pass; on success the step runs as a REUSE step. A failed pass (memory, an attention that
-            // cannot take the F16 cache) leaves the STORE step and its own fallbacks.
+            auto pass_open  = [&]() {
+                return !pass_tried && prefix_pass != PrefixPass::OFF &&
+                       cache.mode == QwenImage21PrefixCache::Mode::STORE && block_id == 0 &&
+                       qwen_image_2_1_prefix_pass_attends(cache.type, flash_attn_enabled, sage_attn_enabled, attn_scale);
+            };
+            // -> whether the pass filled the cache: the step then runs as a REUSE step. A failed pass (memory, an
+            // attention that cannot take the F16 cache) leaves the step as it was.
             auto fill_by_pass = [&]() {
                 pass_tried       = true;
                 const int64_t t0 = ggml_time_ms();
-                auto filled      = run(prefix_only(), BlockCacheGraph::NONE);
+                auto filled      = run(with_mode(QwenImage21PrefixCache::Mode::PREFIX), BlockCacheGraph::NONE);
                 if (!filled.empty() && has_prefix_cache(cache)) {
                     LOG_VERBOSE("Qwen Image 2.1: cached prefix %s (%" PRId64 " tokens, %s) in a prefix-only pass, %.2fs",
                                 cache.name.c_str(), layout.prefix_length, ggml_type_name(cache.type), (ggml_time_ms() - t0) / 1000.0);
@@ -1798,59 +1818,84 @@ namespace Qwen {
                     workspace_.release();
                     sync_runtime_residency();
                     cache.mode = QwenImage21PrefixCache::Mode::REUSE;
-                } else if (!filled.empty()) {
+                    return true;
+                }
+                if (!filled.empty()) {
                     // (an incomplete cache: the STORE step computes it again)
                     free_cache_ctx_and_buffer();
                     LOG_WARN("Qwen Image 2.1: the prefix-only pass left an incomplete prefix cache; computing the first step whole");
                 }
+                return false;
             };
-            auto pass_attends = [&]() {
-                return cache.mode == QwenImage21PrefixCache::Mode::STORE && block_id == 0 &&
-                       qwen_image_2_1_prefix_pass_attends(cache.type, flash_attn_enabled, sage_attn_enabled, attn_scale);
+            // The caches go, for the rest of the sampling run (an isolated pass: the kept prefixes, for itself).
+            auto draw_uncached = [&](const char* drawing_or_retrying) {
+                // The failed graph has ended before persistent inputs are released.
+                free_cache_ctx_and_buffer();
+                if (isolated) {
+                    // The kept prefixes go: the next picture computes its prefix again (the same picture, see PrefixKeep).
+                    LOG_WARN("Qwen Image 2.1: insufficient memory for this pass beside the kept prefixes; retrying without them");
+                } else {
+                    prefix_cache_disabled = true;
+                    if (block_id != 0) {
+                        block_cache_disabled = true;
+                        LOG_WARN("Qwen Image 2.1: insufficient memory for the first-block cache; retrying without it (and without prefix caching) for this sampling run");
+                    } else {
+                        LOG_WARN("Qwen Image 2.1: insufficient memory for prefix caching; %s without it for this sampling run", drawing_or_retrying);
+                    }
+                }
+                QwenImage21PrefixCache uncached;
+                uncached.f16_target_keys = cache.f16_target_keys;
+                return run(uncached, BlockCacheGraph::NONE);
             };
-            if (pass_attends() && (prefix_pass == PrefixPass::ALWAYS ||
-                                   (prefix_pass == PrefixPass::EXACT && keep_prefixes() && layout.prefix_length >= target_length &&
-                                    block_products_rows_alike(layout.prefix_length, target_length)))) {
-                fill_by_pass();
-            }
-            // A STORE step the card cannot hold (foreseen from the cut plans) fills the cache by the pass instead, or,
-            // where the REUSE steps would not fit either, the steps run uncached at once. The same values up to the
-            // rounding of sums the kernels may split by row count. A wrong forecast ends in the fallbacks below.
-            const size_t capacity = pass_attends() && !pass_tried && prefix_pass != PrefixPass::OFF ? graph_capacity_bytes() : 0;
-            if (capacity > 0) {
-                auto foreseen = [&](const QwenImage21PrefixCache& active_cache, const GGMLRunner::StandIn& stand_in = {}) {
+            // The way a STORE step is drawn first, foreseen from the graphs' cut plans against what the card can hold: as
+            // it is where it fits (the REUSE steps after it hold the same cache beside a smaller graph); else by the pass,
+            // where the pass and the REUSE steps fit; else uncached at once. The same values up to the rounding of sums
+            // the kernels may split by row count. A wrong forecast ends in the fallbacks below.
+            enum class FirstStep {
+                ONE_GRAPH,
+                PASS,
+                UNCACHED
+            };
+            auto foresee_first_step = [&]() {
+                const size_t capacity = graph_capacity_bytes();
+                if (capacity == 0) {
+                    return FirstStep::ONE_GRAPH;
+                }
+                auto foreseen = [&](QwenImage21PrefixCache::Mode mode, const GGMLRunner::StandIn& stand_in = {}) {
                     GGMLRunner::Forecast forecast;
-                    run(active_cache, BlockCacheGraph::NONE, &forecast, stand_in);
+                    run(with_mode(mode), BlockCacheGraph::NONE, &forecast, stand_in);
                     return forecast;
                 };
                 const double mb  = 1024.0 * 1024.0;
-                const auto store = foreseen(cache);
+                const auto store = foreseen(QwenImage21PrefixCache::Mode::STORE);
                 LOG_VERBOSE("Qwen Image 2.1: the first step over the prefix and the picture foreseen at %.0f MB of %.0f MB",
                             store.peak_bytes / mb, capacity / mb);
-                if (store.exceeds(capacity)) {
-                    const auto prefix = foreseen(prefix_only());
-                    auto reuse_cache  = cache;
-                    reuse_cache.mode  = QwenImage21PrefixCache::Mode::REUSE;
-                    const auto reuse  = foreseen(reuse_cache, [&](ggml_context* ctx, const std::string& name) -> ggml_tensor* {
-                        const bool entry = starts_with(name, cache.name + ".") && (ends_with(name, ".k") || ends_with(name, ".v"));
-                        return entry ? ggml_new_tensor_2d(ctx, cache.type, config.hidden_size, layout.prefix_length) : nullptr;
-                    });
-                    const bool pass_fits = prefix.fits(capacity) && reuse.fits(capacity);
-                    LOG_INFO("Qwen Image 2.1: the first step over the prefix and the picture needs %.0f MB of %.0f MB; "
-                             "the prefix-only pass %.0f MB, the steps after it %.0f MB: %s",
-                             store.peak_bytes / mb, capacity / mb, prefix.peak_bytes / mb, reuse.peak_bytes / mb,
-                             pass_fits ? "the prefix in a pass of its own" : "without prefix caching");
-                    if (pass_fits) {
-                        fill_by_pass();
-                    }
-                    if (cache.mode == QwenImage21PrefixCache::Mode::STORE) {
-                        free_cache_ctx_and_buffer();
-                        prefix_cache_disabled = true;
-                        LOG_WARN("Qwen Image 2.1: insufficient memory for prefix caching; drawing without it for this sampling run");
-                        QwenImage21PrefixCache uncached;
-                        uncached.f16_target_keys = cache.f16_target_keys;
-                        return run(uncached, BlockCacheGraph::NONE);
-                    }
+                if (!store.exceeds(capacity)) {
+                    return FirstStep::ONE_GRAPH;
+                }
+                const auto prefix = foreseen(QwenImage21PrefixCache::Mode::PREFIX);
+                const auto reuse  = foreseen(QwenImage21PrefixCache::Mode::REUSE, [&](ggml_context* ctx, const std::string& name) -> ggml_tensor* {
+                    const bool entry = starts_with(name, cache.name + ".") && (ends_with(name, ".k") || ends_with(name, ".v"));
+                    return entry ? ggml_new_tensor_2d(ctx, cache.type, config.hidden_size, layout.prefix_length) : nullptr;
+                });
+                const bool pass_fits = prefix.fits(capacity) && reuse.fits(capacity);
+                LOG_INFO("Qwen Image 2.1: the first step over the prefix and the picture needs %.0f MB of %.0f MB; "
+                         "the prefix-only pass %.0f MB, the steps after it %.0f MB: %s",
+                         store.peak_bytes / mb, capacity / mb, prefix.peak_bytes / mb, reuse.peak_bytes / mb,
+                         pass_fits ? "the prefix in a pass of its own" : "without prefix caching");
+                return pass_fits ? FirstStep::PASS : FirstStep::UNCACHED;
+            };
+
+            auto same_picture_by_pass = [&]() {
+                return prefix_pass == PrefixPass::EXACT && keep_prefixes() && layout.prefix_length >= target_length &&
+                       block_products_rows_alike(layout.prefix_length, target_length);
+            };
+            if (pass_open() && (prefix_pass == PrefixPass::ALWAYS || same_picture_by_pass())) {
+                fill_by_pass();
+            } else if (pass_open()) {
+                const FirstStep first = foresee_first_step();
+                if (first == FirstStep::UNCACHED || (first == FirstStep::PASS && !fill_by_pass())) {
+                    return draw_uncached("drawing");
                 }
             }
             auto result = run_step(cache);
@@ -1865,32 +1910,15 @@ namespace Qwen {
                 result = run_step(cache);
             }
             bool short_of_memory = result.empty() && last_compute_status() == GGML_STATUS_ALLOC_FAILED;
-            if (short_of_memory && pass_attends() && !pass_tried && prefix_pass != PrefixPass::OFF) {
+            if (short_of_memory && pass_open()) {
                 LOG_WARN("Qwen Image 2.1: insufficient memory for the first step over the prefix and the picture; the prefix in a pass of its own");
-                fill_by_pass();
-                if (cache.mode == QwenImage21PrefixCache::Mode::REUSE) {
+                if (fill_by_pass()) {
                     result          = run_step(cache);
                     short_of_memory = result.empty() && last_compute_status() == GGML_STATUS_ALLOC_FAILED;
                 }
             }
             if (short_of_memory && (cache.mode != QwenImage21PrefixCache::Mode::NONE || !cache_.empty())) {
-                // The failed graph has ended before persistent inputs are released.
-                free_cache_ctx_and_buffer();
-                if (isolated) {
-                    // The kept prefixes go: the next picture computes its prefix again (the same picture, see PrefixKeep).
-                    LOG_WARN("Qwen Image 2.1: insufficient memory for this pass beside the kept prefixes; retrying without them");
-                } else {
-                    prefix_cache_disabled = true;
-                    if (block_id != 0) {
-                        block_cache_disabled = true;
-                        LOG_WARN("Qwen Image 2.1: insufficient memory for the first-block cache; retrying without it (and without prefix caching) for this sampling run");
-                    } else {
-                        LOG_WARN("Qwen Image 2.1: insufficient memory for prefix caching; retrying without it for this sampling run");
-                    }
-                }
-                QwenImage21PrefixCache uncached;
-                uncached.f16_target_keys = cache.f16_target_keys;
-                return run(uncached, BlockCacheGraph::NONE);
+                return draw_uncached("retrying");
             }
             if (!result.empty() && cache.mode == QwenImage21PrefixCache::Mode::STORE) {
                 if (!has_prefix_cache(cache)) {
