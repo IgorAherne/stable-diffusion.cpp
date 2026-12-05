@@ -328,6 +328,7 @@ namespace sd {
         return held;
     }
 
+    // foresee_resident_bytes mirrors prune's and capture's rules: a change here belongs there too.
     void GraphCutTensorCache::prune(const std::unordered_set<std::string>& keep_names) {
         for (auto it = tensors_.begin(); it != tensors_.end();) {
             if (keep_names.count(it->first)) {

@@ -860,14 +860,21 @@ namespace Qwen {
         // picture). So only where the products are alike at the three counts (block_products_rows_alike) and the
         // prefix is at least as long, the case measured, and with a cache the pass's stand-in attention takes
         // (qwen_image_2_1_prefix_pass_attends).
-        // Off unless SD_QWEN_PREFIX_PASS=1 (read per sampling run; Spellcast3D's launcher sets it on sm_80+): on a
-        // 12 GB RTX 3060 it saves ~0.5 s of a SuperTexture view's first step. The VAE graphs after it once ran ~2x
-        // slower: the process at ~10.9 GB of the card, the driver had put a 64 MB allocation in shared system memory
+        // SD_QWEN_PREFIX_PASS (read per sampling run) is the pass's one switch: "0" never (the one-graph first step
+        // and its fallbacks, as builds before the pass); "fit" (also when unset or unknown: it never changes a picture
+        // whose first step fits) only where that step is foreseen not to fit or fails; "1" that, and also where the
+        // gate above gives the same picture bit for bit (Spellcast3D's launcher on sm_80+); "always" wherever the
+        // pass can fill the cache, the picture alike or not (comparisons). On a 12 GB RTX 3060 the gate's pass saves
+        // ~0.5 s of a SuperTexture view's first step. The VAE graphs after it once ran ~2x slower: the process at ~10.9 GB of the card, the driver had put a 64 MB allocation in shared system memory
         // (WDDM's sysmem fallback: the process's "Shared Usage" counter +64 MB while they were slow); with the run's
         // prefix freed at its end (SD_QWEN_PREFIX_DROP) the decode and the albedo pass stay ~3 GB further from it.
-        // SD_QWEN_PREFIX_PASS=always: the pass wherever it can fill the cache, the picture alike or not (comparisons).
-        bool prefix_pass_enabled = false;
-        bool prefix_pass_always  = false;
+        enum class PrefixPass {
+            OFF,
+            FIT,
+            EXACT,
+            ALWAYS
+        };
+        PrefixPass prefix_pass = PrefixPass::FIT;
 
         // SD_QWEN_PREFIX_DROP=1 (read per sampling run): the run's prefixes are freed at its end even where they are
         // kept (keep_prefixes still decides how a step computes, so the pictures stay the same) - for a caller whose
@@ -1419,8 +1426,14 @@ namespace Qwen {
                 // variable, read now, else the model arg) with its schedule for this run's step count, else the research
                 // setting.
                 const char* prefix_pass_env = std::getenv("SD_QWEN_PREFIX_PASS");
-                prefix_pass_always          = prefix_pass_env != nullptr && std::strcmp(prefix_pass_env, "always") == 0;
-                prefix_pass_enabled         = prefix_pass_always || (prefix_pass_env != nullptr && std::strcmp(prefix_pass_env, "1") == 0);
+                const std::string prefix_pass_value = prefix_pass_env != nullptr ? prefix_pass_env : "fit";
+                prefix_pass = prefix_pass_value == "0"        ? PrefixPass::OFF
+                              : prefix_pass_value == "1"      ? PrefixPass::EXACT
+                              : prefix_pass_value == "always" ? PrefixPass::ALWAYS
+                                                              : PrefixPass::FIT;
+                if (prefix_pass == PrefixPass::FIT && prefix_pass_value != "fit") {
+                    LOG_WARN("ignoring invalid SD_QWEN_PREFIX_PASS '%s' (0, fit, 1 or always): fit", prefix_pass_env);
+                }
                 const char* prefix_drop_env = std::getenv("SD_QWEN_PREFIX_DROP");
                 drop_prefixes_after_run     = prefix_drop_env != nullptr && std::strcmp(prefix_drop_env, "1") == 0;
                 block_cache_states.clear();
@@ -1796,15 +1809,15 @@ namespace Qwen {
                 return cache.mode == QwenImage21PrefixCache::Mode::STORE && block_id == 0 &&
                        qwen_image_2_1_prefix_pass_attends(cache.type, flash_attn_enabled, sage_attn_enabled, attn_scale);
             };
-            if (pass_attends() && prefix_pass_enabled &&
-                (prefix_pass_always || (keep_prefixes() && layout.prefix_length >= target_length &&
-                                        block_products_rows_alike(layout.prefix_length, target_length)))) {
+            if (pass_attends() && (prefix_pass == PrefixPass::ALWAYS ||
+                                   (prefix_pass == PrefixPass::EXACT && keep_prefixes() && layout.prefix_length >= target_length &&
+                                    block_products_rows_alike(layout.prefix_length, target_length)))) {
                 fill_by_pass();
             }
             // A STORE step the card cannot hold (foreseen from the cut plans) fills the cache by the pass instead, or,
             // where the REUSE steps would not fit either, the steps run uncached at once. The same values up to the
             // rounding of sums the kernels may split by row count. A wrong forecast ends in the fallbacks below.
-            const size_t capacity = pass_attends() && !pass_tried ? graph_capacity_bytes() : 0;
+            const size_t capacity = pass_attends() && !pass_tried && prefix_pass != PrefixPass::OFF ? graph_capacity_bytes() : 0;
             if (capacity > 0) {
                 auto over_capacity = [&](const std::vector<GGMLRunner::SegmentFootprint>& segments) {
                     return std::any_of(segments.begin(), segments.end(), [&](const auto& segment) { return segment.bytes() > capacity; });
@@ -1862,7 +1875,7 @@ namespace Qwen {
                 result = run_step(cache);
             }
             bool short_of_memory = result.empty() && last_compute_status() == GGML_STATUS_ALLOC_FAILED;
-            if (short_of_memory && pass_attends() && !pass_tried) {
+            if (short_of_memory && pass_attends() && !pass_tried && prefix_pass != PrefixPass::OFF) {
                 LOG_WARN("Qwen Image 2.1: insufficient memory for the first step over the prefix and the picture; the prefix in a pass of its own");
                 fill_by_pass();
                 if (cache.mode == QwenImage21PrefixCache::Mode::REUSE) {
