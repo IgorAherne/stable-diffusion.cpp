@@ -610,13 +610,7 @@ GGMLRunnerContext GGMLRunner::get_context(ggml_cgraph* graph) {
     runner_ctx.debug_tensors         = &debug_tensors;
     runner_ctx.get_cache_tensor      = [this](const std::string& name) {
         ggml_tensor* tensor = this->get_cache_tensor_by_name(name);
-        if (tensor == nullptr && foreseen_cache_) {
-            tensor = foreseen_cache_(compute_ctx, name);
-            if (tensor != nullptr) {
-                foreseen_cache_tensors_.insert(tensor);
-            }
-        }
-        return tensor;
+        return tensor != nullptr ? tensor : this->stand_in_for(name);
     };
     runner_ctx.cache_tensor = [this, graph](const std::string& name, ggml_tensor* tensor) {
         this->cache(name, tensor, graph);
@@ -725,11 +719,7 @@ std::optional<sd::Tensor<float>> GGMLRunner::compute(get_graph_cb_t get_graph,
     collect_graph_params(graph);
     std::optional<sd::Tensor<float>> output;
     try {
-        output = execute_graph(graph, n_threads, no_return, read_outputs, false);
-        if (!output.has_value() && cut_retry_ && last_compute_status_ == GGML_STATUS_ALLOC_FAILED) {
-            LOG_WARN("%s does not fit in one piece after all; running it in segments", get_desc().c_str());
-            output = execute_graph(graph, n_threads, no_return, read_outputs, true);
-        }
+        output = execute_graph(graph, n_threads, no_return, read_outputs);
     } catch (const std::bad_alloc&) {
         last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
         LOG_ERROR("%s graph allocation failed", get_desc().c_str());
@@ -855,86 +845,108 @@ void GGMLRunner::collect_graph_params(ggml_cgraph* graph) {
     }
 }
 
-size_t GGMLRunner::SegmentFootprint::bytes() const {
+bool GGMLRunner::can_run_segmented(const GraphCutPlan& plan) const {
+    auto manager = residency_manager.lock();
+    return !is_multi_device() && !sd_backend_is_cpu(runtime_backend) &&
+           manager != nullptr && manager->segmented_compute_enabled() &&
+           plan.valid && plan.has_cuts && plan.segments.size() > 1;
+}
+
+ggml_tensor* GGMLRunner::stand_in_for(const std::string& name) {
+    ggml_tensor* tensor = stand_in_ ? stand_in_(compute_ctx, name) : nullptr;
+    if (tensor != nullptr) {
+        stand_ins_.insert(tensor);
+    }
+    return tensor;
+}
+
+static size_t tensor_bytes(const std::vector<ggml_tensor*>& tensors) {
+    size_t bytes = 0;
+    for (const ggml_tensor* tensor : tensors) {
+        bytes = add_bytes(bytes, ggml_nbytes(tensor));
+    }
+    return bytes;
+}
+
+// A plan counts the stand-ins among a graph's inputs in its compute buffer; the graph that will run reads cache
+// entries in their place.
+static size_t compute_bytes_without(size_t stand_in_bytes, size_t compute_buffer_size) {
+    return compute_buffer_size > stand_in_bytes ? compute_buffer_size - stand_in_bytes : 0;
+}
+
+// What a graph, or one segment of it, holds on the runtime device while it runs.
+static size_t held_bytes(size_t compute_bytes, size_t weight_bytes, size_t cut_bytes, size_t cache_bytes) {
     return add_bytes(add_bytes(compute_bytes, weight_bytes), add_bytes(cut_bytes, cache_bytes));
 }
 
-std::vector<GGMLRunner::SegmentFootprint> GGMLRunner::foresee(get_graph_cb_t get_graph,
-                                                              std::function<ggml_tensor*(ggml_context*, const std::string&)> stand_in) {
-    std::vector<SegmentFootprint> footprint;
-    if (graph_active_ || !runner_start()) {
-        return footprint;
+size_t GGMLRunner::segmented_peak_bytes(ggml_cgraph* graph, const GraphCutPlan& plan, size_t cache_bytes) {
+    const auto cut_bytes = cut_cache_.foresee_resident_bytes(graph, plan);
+    size_t peak_bytes    = 0;
+    for (size_t index = 0; index < plan.segments.size(); ++index) {
+        const auto& segment           = plan.segments[index];
+        ggml_context* segment_context = nullptr;
+        auto segment_graph            = ggml_graph_cut::build_segment_graph(graph, segment, &segment_context);
+        cache_bytes                   = add_bytes(cache_bytes, cache_.pending_bytes(segment_graph));
+        ggml_free(segment_context);
+        size_t stand_in_bytes = 0;
+        for (const auto& input : segment.input_refs) {
+            const ggml_tensor* tensor = ggml_graph_cut::input_tensor(graph, input);
+            if (stand_ins_.count(tensor) != 0) {
+                stand_in_bytes = add_bytes(stand_in_bytes, ggml_nbytes(tensor));
+            }
+        }
+        size_t weight_bytes = tensor_bytes(ggml_graph_cut::param_tensors(graph, segment));
+        if (index + 1 < plan.segments.size()) {
+            weight_bytes = add_bytes(weight_bytes, tensor_bytes(ggml_graph_cut::param_tensors(graph, plan.segments[index + 1])));
+        }
+        peak_bytes = std::max(peak_bytes, held_bytes(compute_bytes_without(stand_in_bytes, segment.compute_buffer_size),
+                                                     weight_bytes, cut_bytes[index], cache_bytes));
     }
-    graph_active_   = true;
-    foreseen_cache_ = std::move(stand_in);
-    foreseen_cache_tensors_.clear();
+    return peak_bytes;
+}
+
+GGMLRunner::Forecast GGMLRunner::foresee(get_graph_cb_t get_graph, StandIn stand_in) {
+    Forecast forecast;
+    if (graph_active_ || !runner_start()) {
+        return forecast;
+    }
+    graph_active_ = true;
+    stand_in_     = std::move(stand_in);
     struct ForeseeEndGuard {
         GGMLRunner& runner;
         ~ForeseeEndGuard() {
             runner.cache_.graph_end(false);
-            runner.backend_tensor_data_map.clear();
             runner.free_compute_ctx();
-            runner.foreseen_cache_ = nullptr;
-            runner.foreseen_cache_tensors_.clear();
+            runner.stand_in_ = nullptr;
+            runner.stand_ins_.clear();
             runner.graph_active_ = false;
         }
     } end_guard{*this};
     ggml_cgraph* graph = nullptr;
-    if (prepare_compute_graph(get_graph, &graph)) {
-        collect_graph_params(graph);
-        // A graph with stand-ins is planned apart: its plan's compute buffers hold them, the real graph's do not.
-        ggml_graph_cut::PlanCache own_plans;
-        const auto& plan   = foreseen_cache_tensors_.empty()
-                                 ? resolve_graph_cut_plan(graph)
-                                 : ggml_graph_cut::resolve_plan(runtime_backend, graph, &own_plans, params_tensor_set_, get_desc().c_str());
-        size_t stand_ins = 0;
-        for (const ggml_tensor* tensor : foreseen_cache_tensors_) {
-            stand_ins = add_bytes(stand_ins, ggml_nbytes(tensor));
-        }
-        size_t cache_bytes = add_bytes(cache_.resident_bytes(ggml_backend_get_device(runtime_backend)), stand_ins);
-        auto weight_bytes = [](const std::vector<ggml_tensor*>& params) {
-            size_t bytes = 0;
-            for (ggml_tensor* param : params) {
-                bytes = add_bytes(bytes, ggml_nbytes(param));
-            }
-            return bytes;
-        };
-        if (plan.valid && plan.has_cuts && plan.segments.size() > 1) {
-            const auto cut_bytes = cut_cache_.foresee_resident_bytes(graph, plan);
-            for (size_t index = 0; index < plan.segments.size(); ++index) {
-                const auto& segment           = plan.segments[index];
-                ggml_context* segment_context = nullptr;
-                auto segment_graph            = ggml_graph_cut::build_segment_graph(graph, segment, &segment_context);
-                cache_bytes                   = add_bytes(cache_bytes, cache_.pending_bytes(segment_graph));
-                ggml_free(segment_context);
-                size_t stand_in_bytes = 0;
-                for (const auto& input : segment.input_refs) {
-                    const ggml_tensor* tensor = ggml_graph_cut::input_tensor(graph, input);
-                    if (foreseen_cache_tensors_.count(tensor) != 0) {
-                        stand_in_bytes = add_bytes(stand_in_bytes, ggml_nbytes(tensor));
-                    }
-                }
-                SegmentFootprint entry;
-                entry.group         = segment.group_name;
-                entry.compute_bytes = segment.compute_buffer_size > stand_in_bytes ? segment.compute_buffer_size - stand_in_bytes : 0;
-                entry.weight_bytes  = weight_bytes(ggml_graph_cut::param_tensors(graph, segment));
-                if (index + 1 < plan.segments.size()) {
-                    entry.weight_bytes = add_bytes(entry.weight_bytes, weight_bytes(ggml_graph_cut::param_tensors(graph, plan.segments[index + 1])));
-                }
-                entry.cut_bytes   = cut_bytes[index];
-                entry.cache_bytes = cache_bytes;
-                footprint.push_back(entry);
-            }
-        } else if (plan.valid) {
-            SegmentFootprint entry;
-            entry.group         = "graph";
-            entry.compute_bytes = plan.compute_buffer_size > stand_ins ? plan.compute_buffer_size - stand_ins : 0;
-            entry.weight_bytes  = weight_bytes(collect_used_param_tensors(graph));
-            entry.cache_bytes   = add_bytes(cache_bytes, cache_.pending_bytes(graph));
-            footprint.push_back(entry);
-        }
+    if (!prepare_compute_graph(get_graph, &graph)) {
+        return forecast;
     }
-    return footprint;
+    collect_graph_params(graph);
+    // A graph with stand-ins is planned apart: its plan's compute buffers hold them, the real graph's do not.
+    ggml_graph_cut::PlanCache own_plans;
+    const auto& plan = stand_ins_.empty()
+                           ? resolve_graph_cut_plan(graph)
+                           : ggml_graph_cut::resolve_plan(runtime_backend, graph, &own_plans, params_tensor_set_, get_desc().c_str());
+    if (!plan.valid) {
+        return forecast;
+    }
+    size_t stand_in_bytes = 0;
+    for (const ggml_tensor* tensor : stand_ins_) {
+        stand_in_bytes = add_bytes(stand_in_bytes, ggml_nbytes(tensor));
+    }
+    const size_t cache_bytes = add_bytes(cache_.resident_bytes(ggml_backend_get_device(runtime_backend)), stand_in_bytes);
+    forecast.planned         = true;
+    forecast.peak_bytes      = can_run_segmented(plan)
+                                   ? segmented_peak_bytes(graph, plan, cache_bytes)
+                                   : held_bytes(compute_bytes_without(stand_in_bytes, plan.compute_buffer_size),
+                                                tensor_bytes(collect_used_param_tensors(graph)), 0,
+                                                add_bytes(cache_bytes, cache_.pending_bytes(graph)));
+    return forecast;
 }
 
 size_t GGMLRunner::graph_capacity_bytes() const {
@@ -1079,8 +1091,7 @@ bool GGMLRunner::prefetch_graph_kind(const char* kind, size_t headroom_bytes) {
     return true;
 }
 
-std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n_threads, bool no_return, const std::function<bool()>& read_outputs, bool cut) {
-    cut_retry_ = false;
+std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n_threads, bool no_return, const std::function<bool()>& read_outputs) {
     if (!assign_graph_cut_layer_split_backends(graph)) {
         return std::nullopt;
     }
@@ -1113,12 +1124,31 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
     };
     // A copy ahead for a later graph (prefetch_graph_kind) gives way to the graph that runs now.
     auto fits_monolithic = [&]() { return check_monolithic() || (drop_pending_prefetch() && check_monolithic()); };
-    auto manager         = residency_manager.lock();
-    const bool cuttable  = !is_multi_device() && !sd_backend_is_cpu(runtime_backend) &&
-                           manager != nullptr && manager->segmented_compute_enabled() &&
-                           cached_plan.valid && cached_plan.has_cuts && cached_plan.segments.size() > 1;
-    const bool segmented = cuttable && (cut || !fits_monolithic());
-    cut_retry_           = cuttable && !segmented;
+    // The one ladder of a graph the device may not hold: in one piece where that is expected to fit, else in its cut
+    // segments. The one-piece choice is a forecast: where the run it chose fails for memory before any of the graph
+    // has executed, the graph runs in its segments after all. A failure for memory that leaves this function is the
+    // caller's to answer with a smaller graph.
+    const bool segmentable = can_run_segmented(cached_plan);
+    bool executed          = false;
+    if (!segmentable || fits_monolithic()) {
+        auto output = execute_plan(graph, cached_plan, false, full_measurement, n_threads, no_return, read_outputs, executed);
+        if (output.has_value() || !segmentable || executed || last_compute_status_ != GGML_STATUS_ALLOC_FAILED) {
+            return output;
+        }
+        LOG_WARN("%s does not fit in one piece after all; running it in segments", get_desc().c_str());
+    }
+    return execute_plan(graph, cached_plan, true, full_measurement, n_threads, no_return, read_outputs, executed);
+}
+
+std::optional<Tensor<float>> GGMLRunner::execute_plan(ggml_cgraph* graph,
+                                                      const GraphCutPlan& cached_plan,
+                                                      bool segmented,
+                                                      const ComputeWorkspace::Measurement& full_measurement,
+                                                      int n_threads,
+                                                      bool no_return,
+                                                      const std::function<bool()>& read_outputs,
+                                                      bool& executed) {
+    auto manager = residency_manager.lock();
     ggml_graph_cut::Plan monolithic_plan;
     if (!segmented) {
         monolithic_plan.segments.emplace_back();
@@ -1268,7 +1298,7 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
         t_copy1 = ggml_time_us();
         LOG_DEBUG("%s executing segment %zu/%zu: %s", get_desc().c_str(),
                   index + 1, plan.segments.size(), segment.group_name.c_str());
-        cut_retry_ = false;
+        executed = true;
         if (!execute_segment(segment_graph, n_threads)) {
             return fail_segment("execution");
         }

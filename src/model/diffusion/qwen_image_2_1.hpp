@@ -1504,10 +1504,9 @@ namespace Qwen {
             const int64_t target_length = static_cast<int64_t>(layout.positions.size()) - layout.prefix_length;
             bool block_compare          = false;  // graph A: r1_prev is cached, compare with it
             bool flash_attn_used        = true;
-            // run(..., foresee_only): the graph's footprint, planned but not run, with stand_in for cache entries to come
-            std::vector<GGMLRunner::SegmentFootprint> footprint;
-            std::function<ggml_tensor*(ggml_context*, const std::string&)> stand_in;
-            auto run                    = [&](const QwenImage21PrefixCache& active_cache, BlockCacheGraph stage, bool foresee_only = false) {
+            // run(..., &forecast, stand_in): the graph foreseen instead of run (GGMLRunner::foresee)
+            auto run                    = [&](const QwenImage21PrefixCache& active_cache, BlockCacheGraph stage,
+                                              GGMLRunner::Forecast* forecast = nullptr, const GGMLRunner::StandIn& stand_in = {}) {
                 flash_attn_used    = true;
                 auto checked_cache = active_cache;
                 if (prefix_cache_type == GGML_TYPE_COUNT && active_cache.type == GGML_TYPE_F16) {
@@ -1671,8 +1670,8 @@ namespace Qwen {
                     ggml_build_forward_expand(graph, out);
                     return graph;
                 };
-                if (foresee_only) {
-                    footprint = foresee(build, stand_in);
+                if (forecast != nullptr) {
+                    *forecast = foresee(build, stand_in);
                     return sd::Tensor<float>();
                 }
                 return restore_trailing_singleton_dims(GGMLRunner::compute(build, n_threads, false), x.dim());
@@ -1819,36 +1818,27 @@ namespace Qwen {
             // rounding of sums the kernels may split by row count. A wrong forecast ends in the fallbacks below.
             const size_t capacity = pass_attends() && !pass_tried && prefix_pass != PrefixPass::OFF ? graph_capacity_bytes() : 0;
             if (capacity > 0) {
-                auto over_capacity = [&](const std::vector<GGMLRunner::SegmentFootprint>& segments) {
-                    return std::any_of(segments.begin(), segments.end(), [&](const auto& segment) { return segment.bytes() > capacity; });
+                auto foreseen = [&](const QwenImage21PrefixCache& active_cache, const GGMLRunner::StandIn& stand_in = {}) {
+                    GGMLRunner::Forecast forecast;
+                    run(active_cache, BlockCacheGraph::NONE, &forecast, stand_in);
+                    return forecast;
                 };
-                auto peak = [](const std::vector<GGMLRunner::SegmentFootprint>& segments) {
-                    size_t bytes = 0;
-                    for (const auto& segment : segments) {
-                        bytes = std::max(bytes, segment.bytes());
-                    }
-                    return bytes / (1024.0 * 1024.0);
-                };
-                run(cache, BlockCacheGraph::NONE, true);
-                const auto store = footprint;
+                const double mb  = 1024.0 * 1024.0;
+                const auto store = foreseen(cache);
                 LOG_VERBOSE("Qwen Image 2.1: the first step over the prefix and the picture foreseen at %.0f MB of %.0f MB",
-                            peak(store), capacity / (1024.0 * 1024.0));
-                if (!store.empty() && over_capacity(store)) {
-                    run(prefix_only(), BlockCacheGraph::NONE, true);
-                    const auto prefix = footprint;
+                            store.peak_bytes / mb, capacity / mb);
+                if (store.exceeds(capacity)) {
+                    const auto prefix = foreseen(prefix_only());
                     auto reuse_cache  = cache;
                     reuse_cache.mode  = QwenImage21PrefixCache::Mode::REUSE;
-                    stand_in          = [&](ggml_context* ctx, const std::string& name) -> ggml_tensor* {
+                    const auto reuse  = foreseen(reuse_cache, [&](ggml_context* ctx, const std::string& name) -> ggml_tensor* {
                         const bool entry = starts_with(name, cache.name + ".") && (ends_with(name, ".k") || ends_with(name, ".v"));
                         return entry ? ggml_new_tensor_2d(ctx, cache.type, config.hidden_size, layout.prefix_length) : nullptr;
-                    };
-                    run(reuse_cache, BlockCacheGraph::NONE, true);
-                    stand_in         = nullptr;
-                    const auto reuse = footprint;
-                    const bool pass_fits = !prefix.empty() && !reuse.empty() && !over_capacity(prefix) && !over_capacity(reuse);
+                    });
+                    const bool pass_fits = prefix.fits(capacity) && reuse.fits(capacity);
                     LOG_INFO("Qwen Image 2.1: the first step over the prefix and the picture needs %.0f MB of %.0f MB; "
                              "the prefix-only pass %.0f MB, the steps after it %.0f MB: %s",
-                             peak(store), capacity / (1024.0 * 1024.0), peak(prefix), peak(reuse),
+                             store.peak_bytes / mb, capacity / mb, prefix.peak_bytes / mb, reuse.peak_bytes / mb,
                              pass_fits ? "the prefix in a pass of its own" : "without prefix caching");
                     if (pass_fits) {
                         fill_by_pass();

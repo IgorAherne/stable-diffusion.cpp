@@ -162,9 +162,6 @@ private:
               const std::vector<ggml_tensor*>& params) const;
     bool execute_segment(ggml_cgraph* graph, int n_threads);
     void collect_graph_params(ggml_cgraph* graph);
-    // foresee's stand-ins for cache entries a graph reads that do not exist yet, and the ones it made
-    std::function<ggml_tensor*(ggml_context*, const std::string&)> foreseen_cache_;
-    std::unordered_set<const ggml_tensor*> foreseen_cache_tensors_;
     void update_retained_cache_reclaimer();
     // Graph kinds (set_graph_kind): the weights the last graph of each kind took, and the weights copied ahead for
     // one kind (prefetch_graph_kind) that the next graph taking any of them activates.
@@ -175,10 +172,20 @@ private:
     // A copy ahead still waiting for its graph freed (a graph of this runner short of memory, or the run's end).
     // -> whether there was one.
     bool drop_pending_prefetch();
-    // execute_graph(..., cut = false) ran a graph in one piece that its cut plan could have run in segments, and it
-    // failed before executing: the one-piece choice (fits_monolithic) is a forecast, so compute() runs it again cut.
-    bool cut_retry_ = false;
-    std::optional<sd::Tensor<float>> execute_graph(ggml_cgraph* graph, int n_threads, bool no_return, const std::function<bool()>& read_outputs, bool cut);
+    // Whether a graph with this cut plan may run in its segments here. execute_graph and foresee both ask: a graph
+    // is foreseen the way it would run.
+    bool can_run_segmented(const sd::ggml_graph_cut::Plan& plan) const;
+    // How a graph is run is decided here alone: in one piece, or in the segments of its cut plan.
+    std::optional<sd::Tensor<float>> execute_graph(ggml_cgraph* graph, int n_threads, bool no_return, const std::function<bool()>& read_outputs);
+    // One run of the graph, in one piece or segmented. executed: whether any of the graph was given to the backend.
+    std::optional<sd::Tensor<float>> execute_plan(ggml_cgraph* graph,
+                                                  const sd::ggml_graph_cut::Plan& cached_plan,
+                                                  bool segmented,
+                                                  const sd::ComputeWorkspace::Measurement& full_measurement,
+                                                  int n_threads,
+                                                  bool no_return,
+                                                  const std::function<bool()>& read_outputs,
+                                                  bool& executed);
 
 protected:
     typedef std::function<ggml_cgraph*()> get_graph_cb_t;
@@ -393,32 +400,40 @@ public:
                                              bool no_return                            = false,
                                              const std::function<bool()>& read_outputs = {});
 
+    // GGML_STATUS_ALLOC_FAILED: the last compute()'s graph does not fit on the device, in one piece or in its
+    // segments; the caller can only draw a smaller graph.
     ggml_status last_compute_status() const { return last_compute_status_; }
 
-    // What a segment of a graph's cut plan holds on the runtime device while it runs: its compute buffer, its
-    // weights and the next segment's (copied ahead), the graph-cut tensors held then (GraphCutTensorCache::
-    // foresee_resident_bytes), and the cache entries kept once it has run (those held before the graph and those the
-    // graph persists up to and including this one).
-    struct SegmentFootprint {
-        std::string group;
-        size_t compute_bytes = 0;
-        size_t weight_bytes  = 0;
-        size_t cut_bytes     = 0;
-        size_t cache_bytes   = 0;
-        size_t bytes() const;
+    // The most a graph would hold on the runtime device at once, foreseen from its cut plan without running it, the
+    // way it runs where it does not fit in one piece: segmented where this runner can, else whole. A segment holds
+    // its compute buffer, its weights and the next segment's (copied ahead), the graph-cut tensors of that moment,
+    // and the cache entries kept once it has run: those held before the graph, and those the graph persists up to
+    // and including that segment.
+    struct Forecast {
+        bool planned      = false;  // false: the graph could not be built or planned
+        size_t peak_bytes = 0;
+        bool fits(size_t capacity_bytes) const { return planned && peak_bytes <= capacity_bytes; }
+        bool exceeds(size_t capacity_bytes) const { return planned && peak_bytes > capacity_bytes; }
     };
 
-    // The footprint of each segment of the graph get_graph builds (one for an uncut graph), planned but not run.
-    // Empty where the graph cannot be built or planned. stand_in: a tensor of the shape and type a cache entry the
-    // graph reads will have (nullptr: none), for the entries not cached yet; they count as cache entries held.
-    std::vector<SegmentFootprint> foresee(get_graph_cb_t get_graph,
-                                          std::function<ggml_tensor*(ggml_context*, const std::string&)> stand_in = {});
+    // A tensor of the shape and type a cache entry will have (nullptr: the name is not one), for a graph foreseen
+    // before the entries it reads exist. Stand-ins count as cache entries held.
+    using StandIn = std::function<ggml_tensor*(ggml_context*, const std::string&)>;
+
+    Forecast foresee(get_graph_cb_t get_graph, StandIn stand_in = {});
 
     // The most a graph of this runner could hold on its runtime device: its budget (max_graph_vram_bytes), or less
     // where the device itself has less, everything the residency manager tracks there freed; less the planning
     // headroom. 0: unknown.
     size_t graph_capacity_bytes() const;
 
+private:
+    StandIn stand_in_;
+    std::unordered_set<const ggml_tensor*> stand_ins_;  // the ones made for the graph being foreseen
+    ggml_tensor* stand_in_for(const std::string& name);
+    size_t segmented_peak_bytes(ggml_cgraph* graph, const sd::ggml_graph_cut::Plan& plan, size_t cache_bytes);
+
+public:
     // The kind of the graphs this runner computes next (e.g. "vision", "text"; "" = none): the weights each kind's
     // last graph took are remembered, so that a later graph of a kind can have its weights copied to the card ahead.
     void set_graph_kind(const char* kind) { graph_kind_ = kind != nullptr ? kind : ""; }
