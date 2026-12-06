@@ -804,6 +804,9 @@ namespace sd::pipeline {
         }
 
         sd->reset_cancel_flag();
+        if (sd->model_manager != nullptr) {
+            sd->model_manager->begin_request();
+        }
 
         int64_t t0            = ggml_time_ms();
         sd->vae_tiling_params = sd_img_gen_params->vae_tiling_params;

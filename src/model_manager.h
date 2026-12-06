@@ -122,6 +122,9 @@ private:
     std::map<uintptr_t, std::function<bool()>> workspace_reclaimers_;
     // shared_ptr: StagingRing is complete only in model_manager_staging.cpp
     std::map<ggml_backend_dev_t, std::shared_ptr<StagingRing>> staging_rings_;
+    // Per device, where free memory is a budget the OS lowers under load (Windows), the least free plus tracked memory
+    // a capacity check has read since begin_request: an idle reading overstates what the loaded device grants.
+    mutable std::map<ggml_backend_dev_t, size_t> least_freeable_;
     bool warned_split_lora_skip_ = false;
     std::set<std::string> common_ignore_tensors_;
     std::vector<LoraSpec> loras_;
@@ -331,6 +334,7 @@ public:
     bool fits_compute_backend_capacity(const DeviceMemoryRequest& request,
                                        const std::vector<ggml_tensor*>& required_params) const override;
     size_t compute_backend_device_capacity(ggml_backend_t compute_backend) const override;
+    void begin_request() { least_freeable_.clear(); }
     bool segmented_compute_enabled() const override { return !segmented_compute_disabled_; }
     bool prefetch_enabled() const override { return !prefetch_disabled_; }
     bool keeps_staged_params() const override;

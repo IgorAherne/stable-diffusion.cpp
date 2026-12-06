@@ -17,6 +17,14 @@
 // measurements.
 static constexpr size_t DEVICE_SAFETY_MARGIN = 512ULL * 1024ULL * 1024ULL;
 
+// On Windows the driver reports free memory against the budget the OS gives the process, a budget the OS lowers
+// once the device is loaded; elsewhere it reports the device's own free memory.
+#ifdef _WIN32
+static constexpr bool FREE_MEMORY_IS_A_BUDGET = true;
+#else
+static constexpr bool FREE_MEMORY_IS_A_BUDGET = false;
+#endif
+
 static size_t aligned_offset(const void* buffer, size_t offset, size_t alignment) {
     GGML_ASSERT(alignment != 0 && (alignment & (alignment - 1)) == 0);
     size_t align = (alignment - ((reinterpret_cast<uintptr_t>(buffer) + offset) % alignment)) % alignment;
@@ -1929,6 +1937,11 @@ ModelManager::CapacityCheck ModelManager::check_capacity(
         }
         if (total_bytes > 0) {
             free_bytes = std::min(free_bytes, resident < total_bytes ? total_bytes - resident : 0);
+            if (FREE_MEMORY_IS_A_BUDGET) {
+                const size_t freeable = std::min(add(free_bytes, resident), total_bytes);
+                auto least            = least_freeable_.emplace(device, freeable).first;
+                least->second         = std::min(least->second, freeable);
+            }
         }
         return free_bytes;
     };
@@ -1986,7 +1999,11 @@ size_t ModelManager::compute_backend_device_capacity(ggml_backend_t compute_back
         return SIZE_MAX;
     }
     const size_t tracked  = compute_backend_resident_bytes(compute_backend) + other_runtime_resident_bytes(0, compute_backend);
-    const size_t freeable = std::min(free_bytes + tracked, total_bytes);
+    size_t freeable       = std::min(free_bytes + tracked, total_bytes);
+    auto least            = least_freeable_.find(device);
+    if (least != least_freeable_.end()) {
+        freeable = std::min(freeable, least->second);
+    }
     return freeable > DEVICE_SAFETY_MARGIN ? freeable - DEVICE_SAFETY_MARGIN : 0;
 }
 
