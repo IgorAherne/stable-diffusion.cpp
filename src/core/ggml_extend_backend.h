@@ -88,6 +88,9 @@ private:
 bool sd_backend_is(ggml_backend_t backend, const std::string& name);
 bool sd_backend_is_cpu(ggml_backend_t backend);
 bool sd_backend_supports_cuda_mma(ggml_backend_t backend);
+// Device memory the backend takes for itself while it computes the graph, beside the graph's buffers, and keeps for
+// its later graphs: on CUDA, its convolutions' copies of their operands (0 where nothing is known to take any).
+size_t sd_backend_graph_scratch_bytes(ggml_backend_t backend, ggml_cgraph* graph);
 ggml_backend_buffer_t sd_backend_dev_buffer_from_host_ptr(ggml_backend_dev_t device,
                                                           void* ptr,
                                                           size_t size,

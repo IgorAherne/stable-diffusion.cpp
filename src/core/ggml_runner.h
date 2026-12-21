@@ -156,8 +156,11 @@ private:
     bool retained_cache_reclaimer_   = false;
 
     sd::ComputeWorkspace::Measurement measure(ggml_cgraph* graph, size_t direct_bytes);
+    // What a graph adds on the runtime device beside its buffers: its cut outputs (cut_bytes), its new cache entries
+    // and the part of its backend scratch the backend does not keep yet.
+    size_t added_runtime_bytes(ggml_cgraph* graph, size_t cut_bytes) const;
     std::vector<DeviceMemoryRequest> memory_requests(const std::vector<sd::BackendBufferSize>& sizes,
-                                                     size_t pending_cache_bytes) const;
+                                                     size_t added_bytes) const;
     bool fits(const std::vector<DeviceMemoryRequest>& requests,
               const std::vector<ggml_tensor*>& params) const;
     bool execute_segment(ggml_cgraph* graph, int n_threads);

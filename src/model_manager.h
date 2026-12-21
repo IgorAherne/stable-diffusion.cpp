@@ -1,6 +1,7 @@
 #ifndef __MODEL_MANAGER_H__
 #define __MODEL_MANAGER_H__
 
+#include <algorithm>
 #include <cstdint>
 #include <list>
 #include <map>
@@ -125,6 +126,7 @@ private:
     // Per device, where free memory is a budget the OS lowers under load (Windows), the least free plus tracked memory
     // a capacity check has read since begin_request: an idle reading overstates what the loaded device grants.
     mutable std::map<ggml_backend_dev_t, size_t> least_freeable_;
+    std::map<ggml_backend_t, size_t> compute_backend_scratch_;
     bool warned_split_lora_skip_ = false;
     std::set<std::string> common_ignore_tensors_;
     std::vector<LoraSpec> loras_;
@@ -334,6 +336,14 @@ public:
     bool fits_compute_backend_capacity(const DeviceMemoryRequest& request,
                                        const std::vector<ggml_tensor*>& required_params) const override;
     size_t compute_backend_device_capacity(ggml_backend_t compute_backend) const override;
+    size_t compute_backend_scratch_bytes(ggml_backend_t compute_backend) const override {
+        auto found = compute_backend_scratch_.find(compute_backend);
+        return found != compute_backend_scratch_.end() ? found->second : 0;
+    }
+    void note_compute_backend_scratch(ggml_backend_t compute_backend, size_t scratch_bytes) override {
+        auto& kept = compute_backend_scratch_[compute_backend];
+        kept       = std::max(kept, scratch_bytes);
+    }
     void begin_request() { least_freeable_.clear(); }
     bool segmented_compute_enabled() const override { return !segmented_compute_disabled_; }
     bool prefetch_enabled() const override { return !prefetch_disabled_; }

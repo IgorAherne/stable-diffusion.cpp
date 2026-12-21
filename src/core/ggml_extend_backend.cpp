@@ -516,6 +516,28 @@ bool sd_backend_supports_cuda_mma(ggml_backend_t backend) {
 #endif
 }
 
+size_t sd_backend_graph_scratch_bytes(ggml_backend_t backend, ggml_cgraph* graph) {
+    if (graph == nullptr || !sd_backend_is(backend, "CUDA")) {
+        return 0;
+    }
+    // ggml's CUDA convolutions with F16 weights convert their input (padded) and their weights to F16 copies taken
+    // from the device's memory pool: the largest is the most the graph takes there. The split-K partial sums of
+    // small maps stay within the capacity checks' margin.
+    size_t scratch_bytes = 0;
+    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+        const ggml_tensor* node = ggml_graph_node(graph, i);
+        if (node->op != GGML_OP_CONV_2D || node->src[0]->type != GGML_TYPE_F16) {
+            continue;
+        }
+        const ggml_tensor* input = node->src[1];
+        const size_t padded      = static_cast<size_t>(input->ne[0] + 2 * ggml_get_op_params_i32(node, 2)) *
+                              static_cast<size_t>(input->ne[1] + 2 * ggml_get_op_params_i32(node, 3)) *
+                              static_cast<size_t>(input->ne[2] * input->ne[3]);
+        scratch_bytes = std::max(scratch_bytes, padded * sizeof(ggml_fp16_t) + ggml_nbytes(node->src[0]));
+    }
+    return scratch_bytes;
+}
+
 ggml_backend_t sd_backend_cpu_init() {
     ggml_backend_load_all_once();
     return ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
