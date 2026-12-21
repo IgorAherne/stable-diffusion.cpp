@@ -793,24 +793,24 @@ ComputeWorkspace::Measurement GGMLRunner::measure(ggml_cgraph* graph, size_t dir
     return workspace_.measure(graph, direct_bytes, external_backend, assign_nodes);
 }
 
-size_t GGMLRunner::added_runtime_bytes(ggml_cgraph* graph, size_t cut_bytes) const {
+size_t GGMLRunner::new_scratch_bytes(ggml_cgraph* graph) const {
     const size_t scratch_bytes = sd_backend_graph_scratch_bytes(runtime_backend, graph);
     auto manager               = residency_manager.lock();
     const size_t kept_scratch  = manager != nullptr ? manager->compute_backend_scratch_bytes(runtime_backend) : 0;
-    const size_t new_scratch   = scratch_bytes > kept_scratch ? scratch_bytes - kept_scratch : 0;
-    return add_bytes(add_bytes(cut_bytes, cache_.pending_bytes(graph)), new_scratch);
+    return scratch_bytes > kept_scratch ? scratch_bytes - kept_scratch : 0;
 }
 
 std::vector<DeviceMemoryRequest> GGMLRunner::memory_requests(
     const std::vector<BackendBufferSize>& sizes,
-    size_t added_bytes) const {
+    size_t pending_cache_bytes,
+    size_t scratch_bytes) const {
     std::vector<DeviceMemoryRequest> requests;
     for (const auto& size : sizes) {
-        const size_t retained = retained_runtime_buffer_bytes(size.backend);
-        const size_t reusable = workspace_.bytes(size.backend);
-        const size_t added    = size.backend == runtime_backend ? added_bytes : 0;
-        const size_t pending  = add_bytes(size.bytes > reusable ? size.bytes - reusable : 0, added);
-        size_t limit          = max_graph_vram_bytes;
+        const size_t retained    = retained_runtime_buffer_bytes(size.backend);
+        const size_t reusable    = workspace_.bytes(size.backend);
+        const size_t cache_bytes = size.backend == runtime_backend ? pending_cache_bytes : 0;
+        const size_t pending     = add_bytes(size.bytes > reusable ? size.bytes - reusable : 0, cache_bytes);
+        size_t limit             = max_graph_vram_bytes;
         if (is_multi_device()) {
             size_t index = 0;
             if (size.backend != runtime_backend) {
@@ -822,7 +822,7 @@ std::vector<DeviceMemoryRequest> GGMLRunner::memory_requests(
             }
         }
         requests.push_back({size.backend, reinterpret_cast<uintptr_t>(this), pending,
-                            retained, limit});
+                            retained, limit, size.backend == runtime_backend ? scratch_bytes : 0});
     }
     return requests;
 }
@@ -1115,7 +1115,7 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
         return std::nullopt;
     }
     auto check_monolithic = [&]() {
-        auto requests = memory_requests(full_measurement.buffers, added_runtime_bytes(graph, 0));
+        auto requests = memory_requests(full_measurement.buffers, cache_.pending_bytes(graph), new_scratch_bytes(graph));
         for (auto& request : requests) {
             request.pending_allocation_bytes = add_bytes(request.pending_allocation_bytes, PLANNING_HEADROOM);
         }
@@ -1245,22 +1245,23 @@ std::optional<Tensor<float>> GGMLRunner::execute_plan(ggml_cgraph* graph,
             last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
             return fail_segment("workspace preparation");
         }
-        const size_t cut_bytes   = last ? 0 : cut_cache_.estimate_output_bytes(graph, segment);
-        const size_t added_bytes = added_runtime_bytes(segment_graph, cut_bytes);
-        auto ensure_capacity     = [&]() {
+        const size_t cut_bytes       = last ? 0 : cut_cache_.estimate_output_bytes(graph, segment);
+        const size_t new_cache_bytes = add_bytes(cut_bytes, cache_.pending_bytes(segment_graph));
+        const size_t scratch_bytes   = new_scratch_bytes(segment_graph);
+        auto ensure_capacity         = [&]() {
             sync_runtime_residency();
-            auto requests = memory_requests(measurement.buffers, added_bytes);
+            auto requests = memory_requests(measurement.buffers, new_cache_bytes, scratch_bytes);
             if (fits(requests, weights.params(index))) {
                 return true;
             }
             if (workspace_.release_excess(measurement)) {
                 sync_runtime_residency();
-                requests = memory_requests(measurement.buffers, added_bytes);
+                requests = memory_requests(measurement.buffers, new_cache_bytes, scratch_bytes);
             }
             bool ready = weights.ensure_segment_capacity(index, requests);
             if (!ready && drop_pending_prefetch()) {
                 sync_runtime_residency();
-                requests = memory_requests(measurement.buffers, added_bytes);
+                requests = memory_requests(measurement.buffers, new_cache_bytes, scratch_bytes);
                 ready    = weights.ensure_segment_capacity(index, requests);
             }
             if (!ready && manager != nullptr) {
@@ -1299,7 +1300,7 @@ std::optional<Tensor<float>> GGMLRunner::execute_plan(ggml_cgraph* graph,
         }
         copy_data_to_backend_tensor(segment_graph, false);
         t_copy0                = ggml_time_us();
-        auto prefetch_requests = memory_requests(measurement.buffers, added_bytes);
+        auto prefetch_requests = memory_requests(measurement.buffers, new_cache_bytes, scratch_bytes);
         if (!prefetch_requests.empty()) {
             weights.enqueue_next(index, prefetch_requests.front());
         }

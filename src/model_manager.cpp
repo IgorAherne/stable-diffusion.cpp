@@ -14,8 +14,10 @@
 #include "model/adapter/lora.hpp"
 
 // Kept free beside every compute allocation: backend scratch buffers and pipelines are not included in graph
-// measurements.
+// measurements. A request's known scratch (DeviceMemoryRequest::scratch_bytes) is held in this margin; a larger one
+// keeps SCRATCH_REMAINDER free beside it for the backend's smaller allocations.
 static constexpr size_t DEVICE_SAFETY_MARGIN = 512ULL * 1024ULL * 1024ULL;
+static constexpr size_t SCRATCH_REMAINDER    = 128ULL * 1024ULL * 1024ULL;
 
 // On Windows the driver reports free memory against the budget the OS gives the process, a budget the OS lowers
 // once the device is loaded; elsewhere it reports the device's own free memory.
@@ -1909,7 +1911,8 @@ ModelManager::CapacityCheck ModelManager::check_capacity(
     }
     auto add             = [](size_t a, size_t b) { return b > SIZE_MAX - a ? SIZE_MAX : a + b; };
     const size_t missing = compute_backend_alloc_size(states, true);
-    result.required_device_bytes   = add(add(request.pending_allocation_bytes, missing), DEVICE_SAFETY_MARGIN);
+    const size_t reserve           = std::max(DEVICE_SAFETY_MARGIN, add(request.scratch_bytes, SCRATCH_REMAINDER));
+    result.required_device_bytes   = add(add(request.pending_allocation_bytes, missing), reserve);
     result.required_budget_bytes   = add(request.runtime_peak_bytes(), missing);
     auto available_device_bytes    = [&](ggml_backend_t backend) {
         auto device = ggml_backend_get_device(backend);

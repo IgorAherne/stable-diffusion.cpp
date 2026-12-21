@@ -27,6 +27,9 @@ struct DeviceMemoryRequest {
     size_t pending_allocation_bytes = 0;
     size_t runtime_resident_bytes   = 0;
     size_t max_backend_bytes        = 0;
+    // What the backend will take for itself on top (sd_backend_graph_scratch_bytes beyond what it keeps already):
+    // checked against the device's free memory only, as the backend's own memory always was.
+    size_t scratch_bytes = 0;
 
     // Runtime buffers only; the manager accounts for weights separately.
     size_t runtime_peak_bytes() const {
